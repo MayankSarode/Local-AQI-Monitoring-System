@@ -1,0 +1,10 @@
+{
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.3.5",
+    "tailwindcss": "^4.3.5"
+  },
+  "dependencies": {
+    "lucide-react": "^1.96.0",
+    "recharts": "^3.11.3"
+  }
+}
