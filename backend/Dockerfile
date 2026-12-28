@@ -16,4 +16,4 @@ EXPOSE 8000
 
 # Single worker so APScheduler does not run duplicate hourly jobs;
 # exec form ensures graceful shutdown of FastAPI lifespan hooks.
-CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
+CMD ["sh", "-c", "python -m app.ml.train --horizon 24 && uvicorn app.main:app --host 0.0.0.0 --port 8000"]
