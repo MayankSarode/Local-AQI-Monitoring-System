@@ -125,9 +125,21 @@ def train_and_gate_station(
             .with_for_update()
         ).first()
 
+        active_file_missing = (
+            active is not None and not (BACKEND_DIR / active.artifact_path).exists()
+        )
+
         if active is None:
             promoted = True
             reason = f"Initial active model ({winner['model_name']}; MAE={m['mae']})."
+        elif active_file_missing:
+            active.is_active = False
+            db.flush()  # Satisfy partial unique index before inserting new active row
+            promoted = True
+            reason = (
+                f"Replaced {active.version} because its artifact file was missing on disk "
+                f"(MAE {active.mae:.2f} -> {m['mae']:.2f})."
+            )
         elif m["mae"] < active.mae:
             active.is_active = False
             db.flush()  # Satisfy partial unique index before inserting new active row
