@@ -1,0 +1,38 @@
+name: Daily Data Ingestion
+
+on:
+  schedule:
+    # Runs daily at 02:00 UTC (07:30 IST)
+    - cron: "0 2 * * *"
+  workflow_dispatch: # Lets you trigger a test run manually from the Actions tab
+
+jobs:
+  ingest:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend
+    env:
+      DATABASE_URL: ${{ secrets.DATABASE_URL }}
+      OPENAQ_API_KEY: ${{ secrets.OPENAQ_API_KEY }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: backend/requirements.txt
+
+      - name: Install dependencies
+        run: |
+          pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Ingest latest OpenAQ PM2.5 readings (last 2 days)
+        run: python -m app.ingestion.openaq_client --days 2
+
+      - name: Ingest latest Open-Meteo weather & 72h forecast (last 2 days)
+        run: python -m app.ingestion.weather_client --days 2
