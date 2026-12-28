@@ -4,6 +4,7 @@ from pathlib import Path
 
 import joblib
 import numpy as np
+import pandas as pd
 from sqlalchemy import select
 
 from app.db.models import ModelRegistry
@@ -73,6 +74,21 @@ def train_and_gate_station(
     full_artifact = BACKEND_DIR / rel_artifact
 
     ref_data = _build_reference_data(raw_df, train_df)
+    c = winner["conformal"]
+    oof_sorted = (
+        winner["oof_df"]
+        .assign(_target_utc=pd.to_datetime(winner["oof_df"]["target_at"], utc=True))
+        .sort_values("_target_utc")
+    )
+    recent_tail = oof_sorted.tail(c["window_hours"])
+    conformal_cal = {
+        "method": c["method"],
+        "window_hours": c["window_hours"],
+        "min_cal_samples": c["min_cal_samples"],
+        "target_at_utc": [ts.isoformat() for ts in recent_tail["_target_utc"]],
+        "abs_errors": recent_tail["abs_error"].to_numpy(dtype=np.float32),
+    }
+
     bundle = {
         "version": version,
         "station_id": station_id,
@@ -82,9 +98,11 @@ def train_and_gate_station(
         "objective": winner["objective"],
         "feature_cols": FEATURE_COLS,
         "model": fitted_model,
-        "conformal_q90": winner["conformal"]["q90_pooled"],
+        "conformal_method": c["method"],
+        "conformal_q90": float(c["q90_live"]),
+        "conformal_calibration": conformal_cal,
         "metrics": winner["metrics"],
-        "conformal_eval": winner["conformal"],
+        "conformal_eval": c,
         "reference_data": ref_data,
         "trained_at": now_utc.isoformat(),
     }
@@ -125,6 +143,11 @@ def train_and_gate_station(
                 f"did not beat active {active.version} (MAE {active.mae:.2f})."
             )
 
+        reason += (
+            f" | conformal={c['method']}({c['window_hours']}h) "
+            f"q90=+/-{c['q90_live']} F4_cov={c['final_fold_coverage']*100:.1f}%"
+        )
+
         row = ModelRegistry(
             station_id=station_id,
             version=version,
@@ -135,7 +158,7 @@ def train_and_gate_station(
             rmse=float(m["rmse"]),
             mase=float(m["mase"]),
             baseline_mae=float(m["baseline_mae"]),
-            conformal_q90=float(winner["conformal"]["q90_pooled"]),
+            conformal_q90=float(c["q90_live"]),
             train_rows=int(len(train_df)),
             is_active=promoted,
             notes=reason[:500],
@@ -174,12 +197,16 @@ def main() -> None:
             station_id=sid, horizon_hours=args.horizon, n_splits=args.splits
         )
         m = res["winner"]["metrics"]
+        c = res["winner"]["conformal"]
         print(f"\n=== [{sid}] {res['version']} ===")
         print("  Candidates (MAE, RMSE):", res["candidates"])
         print(
             f"  Winner={res['winner']['model_name']} | MAE={m['mae']} "
             f"| Naive={m['baseline_mae']} | MASE={m['mase']} "
-            f"| q90=+/-{res['winner']['conformal']['q90_pooled']}"
+            f"| q90=+/-{c['q90_live']} "
+            f"(rolling {c['window_hours']}h, "
+            f"F4_cov={c['final_fold_coverage']*100:.1f}%, "
+            f"cal_n={c['live_cal_samples']})"
         )
         print(f"  Promoted={res['promoted']} | {res['reason']}")
         print(f"  Artifact={res['artifact_path']}")

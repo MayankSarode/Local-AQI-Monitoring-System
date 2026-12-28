@@ -3,9 +3,9 @@ import pandas as pd
 from lightgbm import LGBMRegressor
 
 from app.ml.conformal import (
-    apply_conformal_interval,
+    backtest_conformal_strategy,
     compute_conformal_quantile,
-    evaluate_interval_coverage,
+    compute_conformal_quantile_from_scores,
 )
 from app.ml.features import FEATURE_COLS, build_feature_matrix, get_training_frame
 
@@ -31,6 +31,10 @@ CANDIDATE_SPECS: list[dict] = [
     {"model_name": "lgbm_level_l1", "target_mode": "level", "overrides": {"objective": "regression_l1"}},
     {"model_name": "lgbm_delta_l1", "target_mode": "delta", "overrides": {"objective": "regression_l1"}},
 ]
+
+DEFAULT_CONFORMAL_METHOD = "rolling"
+DEFAULT_CONFORMAL_WINDOW_HOURS = 336
+DEFAULT_CONFORMAL_MIN_SAMPLES = 48
 
 
 def build_lgbm_model(overrides: dict | None = None) -> LGBMRegressor:
@@ -111,8 +115,10 @@ def evaluate_station(
     target_mode: str = "level",
     model_name: str | None = None,
     lgbm_overrides: dict | None = None,
+    conformal_window_hours: int = DEFAULT_CONFORMAL_WINDOW_HOURS,
+    conformal_min_samples: int = DEFAULT_CONFORMAL_MIN_SAMPLES,
 ) -> dict:
-    """Run purged rolling CV for a single candidate plus forward conformal check."""
+    """Run purged rolling CV for a single candidate plus rolling conformal check."""
     if target_mode not in ("seasonal_naive", "level", "delta"):
         raise ValueError(f"Unsupported target_mode: {target_mode!r}")
 
@@ -177,6 +183,8 @@ def evaluate_station(
                     "y_pred": y_pred,
                     "naive_pred": naive_val,
                     "abs_error": np.abs(y_val - y_pred),
+                    "roll_std_24h": va_df["pm25_roll_std_24h"].to_numpy(dtype=float),
+                    "roll_mean_24h": va_df["pm25_roll_mean_24h"].to_numpy(dtype=float),
                 }
             )
         )
@@ -197,17 +205,33 @@ def evaluate_station(
         else 0.0
     )
 
-    early = oof_df[oof_df["fold"] < n_splits]
-    final = oof_df[oof_df["fold"] == n_splits]
+    static_bt = backtest_conformal_strategy(
+        oof_df, method="static", eval_fold=n_splits, alpha=alpha
+    )
+    rolling_bt = backtest_conformal_strategy(
+        oof_df,
+        method=DEFAULT_CONFORMAL_METHOD,
+        eval_fold=n_splits,
+        alpha=alpha,
+        window_hours=conformal_window_hours,
+        min_cal_samples=conformal_min_samples,
+    )
 
-    q_earlier = compute_conformal_quantile(
-        early["y_true"].to_numpy(), early["y_pred"].to_numpy(), alpha=alpha
-    )
-    lo_final, hi_final = apply_conformal_interval(
-        final["y_pred"].to_numpy(), q_earlier, clip_min=0.0
-    )
-    final_cov = evaluate_interval_coverage(final["y_true"].to_numpy(), lo_final, hi_final)
     q_pooled = compute_conformal_quantile(yt_all, yp_all, alpha=alpha)
+
+    oof_sorted = oof_df.assign(
+        _target_utc=pd.to_datetime(oof_df["target_at"], utc=True)
+    ).sort_values("_target_utc")
+    latest_target = oof_sorted["_target_utc"].max()
+    cutoff = latest_target - pd.Timedelta(hours=conformal_window_hours)
+    recent_oof = oof_sorted.loc[oof_sorted["_target_utc"] >= cutoff]
+    if len(recent_oof) < conformal_min_samples:
+        recent_oof = oof_sorted.tail(conformal_min_samples)
+    q_live = compute_conformal_quantile_from_scores(
+        recent_oof["abs_error"].to_numpy(dtype=float),
+        alpha=alpha,
+        warn_on_clamp=False,
+    )
 
     top_features: list[tuple[str, float]] = []
     if last_model is not None:
@@ -241,11 +265,23 @@ def evaluate_station(
             "beats_baseline": bool(pooled_mae < pooled_naive_mae),
         },
         "conformal": {
+            "method": DEFAULT_CONFORMAL_METHOD,
             "alpha": alpha,
-            "q90_from_earlier_folds": round(q_earlier, 2),
+            "window_hours": conformal_window_hours,
+            "min_cal_samples": conformal_min_samples,
+            "q90_live": round(q_live, 2),
             "q90_pooled": round(q_pooled, 2),
-            "final_fold_coverage": round(final_cov["coverage"], 3),
-            "final_fold_mean_width": round(final_cov["mean_width"], 2),
+            "q90_from_earlier_folds": round(static_bt["q_min"], 2),
+            "final_fold_coverage": round(rolling_bt["coverage"], 3),
+            "final_fold_mean_width": round(rolling_bt["mean_width"], 2),
+            "final_fold_interval_score": round(rolling_bt["interval_score"], 2),
+            "final_fold_q_range": [
+                round(rolling_bt["q_min"], 2),
+                round(rolling_bt["q_max"], 2),
+            ],
+            "static_final_fold_coverage": round(static_bt["coverage"], 3),
+            "static_final_fold_interval_score": round(static_bt["interval_score"], 2),
+            "live_cal_samples": int(len(recent_oof)),
         },
         "folds": fold_reports,
         "top_features": top_features,
@@ -258,6 +294,8 @@ def evaluate_candidates(
     horizon_hours: int = 24,
     n_splits: int = 4,
     alpha: float = 0.10,
+    conformal_window_hours: int = DEFAULT_CONFORMAL_WINDOW_HOURS,
+    conformal_min_samples: int = DEFAULT_CONFORMAL_MIN_SAMPLES,
 ) -> tuple[dict, list[dict]]:
     """Evaluate all configured candidates and return (winner, all_results)."""
     results = [
@@ -269,6 +307,8 @@ def evaluate_candidates(
             target_mode=spec["target_mode"],
             model_name=spec["model_name"],
             lgbm_overrides=spec["overrides"],
+            conformal_window_hours=conformal_window_hours,
+            conformal_min_samples=conformal_min_samples,
         )
         for spec in CANDIDATE_SPECS
     ]

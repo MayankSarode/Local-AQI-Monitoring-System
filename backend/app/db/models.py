@@ -131,7 +131,7 @@ class ForecastLog(Base):
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )
 
-    __table_args__ = (
+    __table_args__ = ( 
         UniqueConstraint(
             "model_registry_id",
             "issued_at",
