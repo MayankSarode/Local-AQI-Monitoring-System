@@ -60,6 +60,41 @@ def compute_conformal_quantile(
         np.abs(yt - yp), alpha=alpha, warn_on_clamp=warn_on_clamp
     )
 
+import math
+import numpy as np
+
+
+def compute_log_conformal_quantile(
+    y_true: np.ndarray,
+    y_pred: np.ndarray,
+    alpha: float = 0.10,
+) -> float:
+    """Finite-sample split conformal quantile in log1p space."""
+    yt = np.log1p(np.maximum(0.0, np.asarray(y_true, dtype=float)))
+    yp = np.log1p(np.maximum(0.0, np.asarray(y_pred, dtype=float)))
+    scores = np.abs(yt - yp)
+    scores = scores[np.isfinite(scores)]
+    n = len(scores)
+    if n == 0:
+        return 0.0
+    rank = int(math.ceil((n + 1) * (1.0 - alpha)))
+    rank = min(max(rank, 1), n)
+    return float(np.sort(scores)[rank - 1])
+
+
+def apply_log_conformal_interval(
+    y_pred: np.ndarray,
+    q_log: float,
+    clip_min: float = 0.0,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Apply symmetric log1p-space quantile, returning multiplicative bounds."""
+    yp_log = np.log1p(np.maximum(0.0, np.asarray(y_pred, dtype=float)))
+    lower = np.expm1(yp_log - q_log)
+    upper = np.expm1(yp_log + q_log)
+    if clip_min is not None:
+        lower = np.maximum(clip_min, lower)
+        upper = np.maximum(clip_min, upper)
+    return lower, upper
 
 def resolve_min_scale(
     scales: np.ndarray,

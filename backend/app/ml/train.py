@@ -87,6 +87,7 @@ def train_and_gate_station(
         "min_cal_samples": c["min_cal_samples"],
         "target_at_utc": [ts.isoformat() for ts in recent_tail["_target_utc"]],
         "abs_errors": recent_tail["abs_error"].to_numpy(dtype=np.float32),
+        "log_abs_errors": recent_tail["log_abs_error"].to_numpy(dtype=np.float32),
     }
 
     bundle = {
@@ -157,7 +158,7 @@ def train_and_gate_station(
 
         reason += (
             f" | conformal={c['method']}({c['window_hours']}h) "
-            f"q90=+/-{c['q90_live']} F4_cov={c['final_fold_coverage']*100:.1f}%"
+            f"q90_log={c['q90_live']:.4f} F4_cov={c['final_fold_coverage']*100:.1f}%"
         )
 
         row = ModelRegistry(
@@ -215,8 +216,8 @@ def main() -> None:
         print(
             f"  Winner={res['winner']['model_name']} | MAE={m['mae']} "
             f"| Naive={m['baseline_mae']} | MASE={m['mase']} "
-            f"| q90=+/-{c['q90_live']} "
-            f"(rolling {c['window_hours']}h, "
+            f"| q90_log={c['q90_live']:.4f} "
+            f"(rolling_log {c['window_hours']}h, "
             f"F4_cov={c['final_fold_coverage']*100:.1f}%, "
             f"cal_n={c['live_cal_samples']})"
         )

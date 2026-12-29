@@ -3,9 +3,10 @@ import pandas as pd
 from lightgbm import LGBMRegressor
 
 from app.ml.conformal import (
+    apply_log_conformal_interval,
     backtest_conformal_strategy,
-    compute_conformal_quantile,
     compute_conformal_quantile_from_scores,
+    compute_log_conformal_quantile,
 )
 from app.ml.features import FEATURE_COLS, build_feature_matrix, get_training_frame
 
@@ -32,7 +33,7 @@ CANDIDATE_SPECS: list[dict] = [
     {"model_name": "lgbm_delta_l1", "target_mode": "delta", "overrides": {"objective": "regression_l1"}},
 ]
 
-DEFAULT_CONFORMAL_METHOD = "rolling"
+DEFAULT_CONFORMAL_METHOD = "rolling_log"
 DEFAULT_CONFORMAL_WINDOW_HOURS = 336
 DEFAULT_CONFORMAL_MIN_SAMPLES = 48
 
@@ -64,6 +65,71 @@ def _mae(y_true: np.ndarray, y_pred: np.ndarray) -> float:
 
 def _rmse(y_true: np.ndarray, y_pred: np.ndarray) -> float:
     return float(np.sqrt(np.mean((y_true - y_pred) ** 2)))
+
+
+def _interval_score(
+    y_true: np.ndarray,
+    lower: np.ndarray,
+    upper: np.ndarray,
+    alpha: float = 0.10,
+) -> float:
+    width = upper - lower
+    below = np.maximum(0.0, lower - y_true)
+    above = np.maximum(0.0, y_true - upper)
+    return float(np.mean(width + (2.0 / alpha) * (below + above)))
+
+
+def _backtest_rolling_log(
+    oof_df: pd.DataFrame,
+    eval_fold: int,
+    alpha: float = 0.10,
+    window_hours: int = DEFAULT_CONFORMAL_WINDOW_HOURS,
+    min_cal_samples: int = DEFAULT_CONFORMAL_MIN_SAMPLES,
+) -> dict:
+    """Causal rolling split conformal backtest in log1p space on eval_fold."""
+    df = oof_df.assign(
+        origin_utc=pd.to_datetime(oof_df["origin_at"], utc=True),
+        target_utc=pd.to_datetime(oof_df["target_at"], utc=True),
+    ).sort_values("origin_utc")
+
+    eval_rows = df.loc[df["fold"] == eval_fold]
+    lowers: list[float] = []
+    uppers: list[float] = []
+    y_trues: list[float] = []
+    q_vals: list[float] = []
+
+    for row in eval_rows.itertuples(index=False):
+        cutoff_hi = row.origin_utc
+        cutoff_lo = cutoff_hi - pd.Timedelta(hours=window_hours)
+
+        # Causal calibration: only past errors whose target_at was already observable
+        cal = df.loc[(df["target_utc"] <= cutoff_hi) & (df["target_utc"] >= cutoff_lo)]
+        if len(cal) < min_cal_samples:
+            cal = df.loc[df["target_utc"] <= cutoff_hi].tail(min_cal_samples)
+
+        q_log = compute_conformal_quantile_from_scores(
+            cal["log_abs_error"].to_numpy(dtype=float),
+            alpha=alpha,
+            warn_on_clamp=False,
+        )
+        lo, hi = apply_log_conformal_interval(np.array([row.y_pred]), q_log, clip_min=0.0)
+        lowers.append(float(lo[0]))
+        uppers.append(float(hi[0]))
+        y_trues.append(float(row.y_true))
+        q_vals.append(float(q_log))
+
+    yt = np.asarray(y_trues, dtype=float)
+    lo_arr = np.asarray(lowers, dtype=float)
+    hi_arr = np.asarray(uppers, dtype=float)
+    covered = (yt >= lo_arr) & (yt <= hi_arr)
+
+    return {
+        "coverage": float(np.mean(covered)) if yt.size else 0.0,
+        "mean_width": float(np.mean(hi_arr - lo_arr)) if yt.size else 0.0,
+        "interval_score": _interval_score(yt, lo_arr, hi_arr, alpha=alpha) if yt.size else 0.0,
+        "q_min": float(np.min(q_vals)) if q_vals else 0.0,
+        "q_max": float(np.max(q_vals)) if q_vals else 0.0,
+    }
 
 
 def make_expanding_folds(
@@ -118,7 +184,7 @@ def evaluate_station(
     conformal_window_hours: int = DEFAULT_CONFORMAL_WINDOW_HOURS,
     conformal_min_samples: int = DEFAULT_CONFORMAL_MIN_SAMPLES,
 ) -> dict:
-    """Run purged rolling CV for a single candidate plus rolling conformal check."""
+    """Run purged rolling CV for a single candidate plus rolling log conformal check."""
     if target_mode not in ("seasonal_naive", "level", "delta"):
         raise ValueError(f"Unsupported target_mode: {target_mode!r}")
 
@@ -183,6 +249,10 @@ def evaluate_station(
                     "y_pred": y_pred,
                     "naive_pred": naive_val,
                     "abs_error": np.abs(y_val - y_pred),
+                    "log_abs_error": np.abs(
+                        np.log1p(np.maximum(0.0, y_val))
+                        - np.log1p(np.maximum(0.0, y_pred))
+                    ),
                     "roll_std_24h": va_df["pm25_roll_std_24h"].to_numpy(dtype=float),
                     "roll_mean_24h": va_df["pm25_roll_mean_24h"].to_numpy(dtype=float),
                 }
@@ -208,16 +278,21 @@ def evaluate_station(
     static_bt = backtest_conformal_strategy(
         oof_df, method="static", eval_fold=n_splits, alpha=alpha
     )
-    rolling_bt = backtest_conformal_strategy(
+    rolling_log_bt = _backtest_rolling_log(
         oof_df,
-        method=DEFAULT_CONFORMAL_METHOD,
         eval_fold=n_splits,
         alpha=alpha,
         window_hours=conformal_window_hours,
         min_cal_samples=conformal_min_samples,
     )
 
-    q_pooled = compute_conformal_quantile(yt_all, yp_all, alpha=alpha)
+    q_pooled_log = compute_log_conformal_quantile(yt_all, yp_all, alpha=alpha)
+    early = oof_df.loc[oof_df["fold"] < n_splits]
+    q_earlier_log = compute_log_conformal_quantile(
+        early["y_true"].to_numpy(dtype=float),
+        early["y_pred"].to_numpy(dtype=float),
+        alpha=alpha,
+    )
 
     oof_sorted = oof_df.assign(
         _target_utc=pd.to_datetime(oof_df["target_at"], utc=True)
@@ -227,8 +302,9 @@ def evaluate_station(
     recent_oof = oof_sorted.loc[oof_sorted["_target_utc"] >= cutoff]
     if len(recent_oof) < conformal_min_samples:
         recent_oof = oof_sorted.tail(conformal_min_samples)
-    q_live = compute_conformal_quantile_from_scores(
-        recent_oof["abs_error"].to_numpy(dtype=float),
+
+    q_live_log = compute_conformal_quantile_from_scores(
+        recent_oof["log_abs_error"].to_numpy(dtype=float),
         alpha=alpha,
         warn_on_clamp=False,
     )
@@ -269,15 +345,15 @@ def evaluate_station(
             "alpha": alpha,
             "window_hours": conformal_window_hours,
             "min_cal_samples": conformal_min_samples,
-            "q90_live": round(q_live, 2),
-            "q90_pooled": round(q_pooled, 2),
-            "q90_from_earlier_folds": round(static_bt["q_min"], 2),
-            "final_fold_coverage": round(rolling_bt["coverage"], 3),
-            "final_fold_mean_width": round(rolling_bt["mean_width"], 2),
-            "final_fold_interval_score": round(rolling_bt["interval_score"], 2),
+            "q90_live": round(q_live_log, 4),
+            "q90_pooled": round(q_pooled_log, 4),
+            "q90_from_earlier_folds": round(q_earlier_log, 4),
+            "final_fold_coverage": round(rolling_log_bt["coverage"], 3),
+            "final_fold_mean_width": round(rolling_log_bt["mean_width"], 2),
+            "final_fold_interval_score": round(rolling_log_bt["interval_score"], 2),
             "final_fold_q_range": [
-                round(rolling_bt["q_min"], 2),
-                round(rolling_bt["q_max"], 2),
+                round(rolling_log_bt["q_min"], 4),
+                round(rolling_log_bt["q_max"], 4),
             ],
             "static_final_fold_coverage": round(static_bt["coverage"], 3),
             "static_final_fold_interval_score": round(static_bt["interval_score"], 2),

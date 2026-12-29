@@ -8,7 +8,8 @@ from app.ml.conformal import apply_conformal_interval
 from app.ml.data import load_station_series
 from app.ml.evaluate import predict_with_mode
 from app.ml.features import FEATURE_COLS, build_feature_matrix, get_latest_inference_row
-from app.ml.train import load_artifact
+from app.ml.train import load_artifact 
+from app.ml.conformal import apply_conformal_interval, apply_log_conformal_interval
 
 
 def pm25_to_cpcb_category(pm25: float) -> str:
@@ -61,8 +62,12 @@ def generate_live_forecast(
         latest["seasonal_naive_pred"].to_numpy(),
         bundle["target_mode"],
     )
+    method = bundle.get("conformal_method", "static")
     q90 = float(bundle.get("conformal_q90", active_model.conformal_q90))
-    lo, hi = apply_conformal_interval(y_pred, q90)
+    if method == "rolling_log":
+        lo, hi = apply_log_conformal_interval(y_pred, q90)
+    else:
+        lo, hi = apply_conformal_interval(y_pred, q90)
 
     pred_val = round(float(y_pred[0]), 2)
     lo_val = round(float(lo[0]), 2)
