@@ -25,6 +25,10 @@ export interface ForecastPoint {
   model_name: string;
   model_version: string;
   logged_id: number | null;
+  lower_50?: number | null;
+  upper_50?: number | null;
+  lower_20?: number | null;
+  upper_20?: number | null;
 }
 
 export interface ReadingPoint {
@@ -77,6 +81,33 @@ export interface ModelVersion {
   is_active: boolean;
 }
 
+export interface ForecastHistoryItem {
+  id: number;
+  station_id: number;
+  horizon_hours: number;
+  origin_at: string;
+  target_at: string;
+  predicted_pm25: number;
+  lower_90: number;
+  upper_90: number;
+  actual_pm25: number | null;
+  abs_error: number | null;
+  within_band: boolean | null;
+  predicted_aqi_category: string;
+  actual_aqi_category: string | null;
+  model_version: string | null;
+}
+
+export interface ForecastHistoryResponse {
+  station_id: number;
+  total_logged: number;
+  matched_count: number;
+  pending_count: number;
+  live_mae: number | null;
+  band_coverage_pct: number | null;
+  items: ForecastHistoryItem[];
+}
+
 export const api = {
 
     getStations: () => fetchJson<Station[]>(`${API_BASE}/api/v1/stations/`),
@@ -91,6 +122,10 @@ export const api = {
     getDrift: (stationId: number, recentDays = 14) =>
         fetchJson<DriftResponse>(
         `${API_BASE}/api/v1/monitoring/${stationId}/drift?recent_days=${recentDays}`
+        ),
+    getForecastHistory: (stationId: number, limit = 30) =>
+        fetchJson<ForecastHistoryResponse>(
+        `${API_BASE}/api/v1/forecasts/${stationId}/history?limit=${limit}`
         ),
     login: (username: string, password: string) =>
     fetchJson<{ access_token: string; token_type: string }>(

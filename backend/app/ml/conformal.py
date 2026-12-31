@@ -147,6 +147,45 @@ def apply_conformal_interval(
     upper = np.maximum(clip_min, yp + radius)
     return lower, upper
 
+def compute_asym_log_conformal_quantiles(
+    y_true: np.ndarray,
+    y_pred: np.ndarray,
+    alpha: float = 0.10,
+) -> tuple[float, float]:
+    """Separate one-sided conformal quantiles (q_lo_log, q_hi_log) in log1p space.
+
+    Uses alpha / 2 on each side so the combined two-sided interval targets
+    (1 - alpha) coverage without letting downward drops inflate the upper bound.
+    """
+    yt = np.log1p(np.maximum(0.0, np.asarray(y_true, dtype=float)))
+    yp = np.log1p(np.maximum(0.0, np.asarray(y_pred, dtype=float)))
+
+    lo_scores = np.maximum(0.0, yp - yt)  # downside misses only
+    hi_scores = np.maximum(0.0, yt - yp)  # upside misses only
+
+    q_lo = compute_conformal_quantile_from_scores(
+        lo_scores[np.isfinite(lo_scores)], alpha=alpha / 2.0, warn_on_clamp=False
+    )
+    q_hi = compute_conformal_quantile_from_scores(
+        hi_scores[np.isfinite(hi_scores)], alpha=alpha / 2.0, warn_on_clamp=False
+    )
+    return q_lo, q_hi
+
+
+def apply_asym_log_conformal_interval(
+    y_pred: np.ndarray,
+    q_lo_log: float,
+    q_hi_log: float,
+    clip_min: float = 0.0,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Apply asymmetric log1p-space quantiles and map back to raw PM2.5."""
+    yp_log = np.log1p(np.maximum(0.0, np.asarray(y_pred, dtype=float)))
+    lower = np.expm1(np.maximum(0.0, yp_log - q_lo_log))
+    upper = np.expm1(yp_log + q_hi_log)
+    if clip_min is not None:
+        lower = np.maximum(clip_min, lower)
+        upper = np.maximum(clip_min, upper)
+    return lower, upper
 
 def apply_normalized_conformal_interval(
     y_pred: np.ndarray,

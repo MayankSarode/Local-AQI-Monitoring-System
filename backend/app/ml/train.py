@@ -13,7 +13,7 @@ from app.ml.data import load_active_stations, load_station_series
 from app.ml.drift import DRIFT_FEATURES
 from app.ml.evaluate import (
     DEFAULT_LGBM_PARAMS,
-    build_lgbm_model,
+    build_candidate_model,
     evaluate_candidates,
 )
 from app.ml.features import FEATURE_COLS, build_feature_matrix, get_training_frame
@@ -57,6 +57,7 @@ def train_and_gate_station(
     train_df = get_training_frame(feat_df).dropna(subset=["seasonal_naive_pred"])
 
     target_mode = winner["target_mode"]
+    model_type = winner.get("model_type", "lgbm")
     if target_mode == "seasonal_naive":
         fitted_model = None
     else:
@@ -64,7 +65,7 @@ def train_and_gate_station(
         naive_tr = train_df["seasonal_naive_pred"].to_numpy(dtype=float)
         y_fit = (y_true - naive_tr) if target_mode == "delta" else y_true
         obj = winner["objective"] or DEFAULT_LGBM_PARAMS["objective"]
-        fitted_model = build_lgbm_model({"objective": obj})
+        fitted_model = build_candidate_model(model_type, {"objective": obj})
         fitted_model.fit(train_df[FEATURE_COLS], y_fit)
 
     now_utc = datetime.now(timezone.utc)
@@ -77,17 +78,18 @@ def train_and_gate_station(
     c = winner["conformal"]
     oof_sorted = (
         winner["oof_df"]
-        .assign(_target_utc=pd.to_datetime(winner["oof_df"]["target_at"], utc=True))
-        .sort_values("_target_utc")
+        .assign(target_utc=pd.to_datetime(winner["oof_df"]["target_at"], utc=True))
+        .sort_values("target_utc")
     )
     recent_tail = oof_sorted.tail(c["window_hours"])
     conformal_cal = {
         "method": c["method"],
         "window_hours": c["window_hours"],
         "min_cal_samples": c["min_cal_samples"],
-        "target_at_utc": [ts.isoformat() for ts in recent_tail["_target_utc"]],
+        "target_at_utc": [ts.isoformat() for ts in recent_tail["target_utc"]],
         "abs_errors": recent_tail["abs_error"].to_numpy(dtype=np.float32),
-        "log_abs_errors": recent_tail["log_abs_error"].to_numpy(dtype=np.float32),
+        "log_err_lo": recent_tail["log_err_lo"].to_numpy(dtype=np.float32),
+        "log_err_hi": recent_tail["log_err_hi"].to_numpy(dtype=np.float32),
     }
 
     bundle = {
@@ -99,8 +101,10 @@ def train_and_gate_station(
         "objective": winner["objective"],
         "feature_cols": FEATURE_COLS,
         "model": fitted_model,
-        "conformal_method": c["method"],
+        "conformal_method": c["method"],  # "rolling_log_asym"
         "conformal_q90": float(c["q90_live"]),
+        "conformal_q90_lo": float(c["q90_lo_live"]),
+        "conformal_q90_hi": float(c["q90_hi_live"]),
         "conformal_calibration": conformal_cal,
         "metrics": winner["metrics"],
         "conformal_eval": c,

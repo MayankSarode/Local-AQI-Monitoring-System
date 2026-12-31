@@ -1,13 +1,17 @@
 import { useEffect, useState } from "react";
+import { ChevronDown, ChevronUp } from "lucide-react";
 import {
   api,
   type DriftResponse,
+  type ForecastHistoryResponse,
   type ForecastPoint,
   type ReadingPoint,
   type Station,
 } from "./api";
+import ForecastHistoryPanel from "./components/ForecastHistoryPanel";
 import ForecastChart from "./components/ForecastChart";
 import DriftHealthPanel from "./components/DriftHealthPanel";
+import AdminForecastComparisonChart from "./components/AdminForecastComparisonChart"
 import AdminControlsPanel from "./components/AdminControlsPanel";
 
 const CATEGORY_STYLES: Record<string, string> = {
@@ -29,6 +33,9 @@ export default function App() {
   const [error, setError] = useState<string | null>(null);
   const [simulatedDrift, setSimulatedDrift] = useState(false);
   const [refreshTick, setRefreshTick] = useState(0);
+  const [showAdminMobile, setShowAdminMobile] = useState(false);
+  const [history, setHistory] = useState<ForecastHistoryResponse | null>(null);
+  const [adminToken, setAdminToken] = useState<string | null>(null);
 
   useEffect(() => {
     api
@@ -48,11 +55,13 @@ export default function App() {
       api.getForecast(stationId, 24),
       api.getReadings(stationId, 168),
       api.getDrift(stationId, 14),
+      api.getForecastHistory(stationId, 30),
     ])
-      .then(([fc, rd, dr]) => {
+      .then(([fc, rd, dr, hist]) => {
         setForecast(fc);
         setReadings(rd.readings);
         setDrift(dr);
+        setHistory(hist);
       })
       .catch((err) => setError(err.message))
       .finally(() => setLoading(false));
@@ -63,21 +72,22 @@ export default function App() {
     "bg-slate-800 text-slate-300 border-slate-700";
 
   return (
-    <div className="min-h-screen bg-slate-950 text-slate-100 p-6">
-      <div className="max-w-6xl mx-auto space-y-6">
-        <header className="flex flex-wrap items-center justify-between gap-4 border-b border-slate-800 pb-4">
-          <div>
-            <h1 className="text-2xl font-semibold tracking-tight">
+    <div className="min-h-screen bg-slate-950 text-slate-100 p-4 sm:p-6">
+      <div className="max-w-6xl mx-auto space-y-4 sm:space-y-6">
+        <header className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 border-b border-slate-800 pb-4">
+          <div className="min-w-0">
+            <h1 className="text-xl sm:text-2xl font-semibold tracking-tight">
               AQI Early-Warning Dashboard
             </h1>
-            <p className="text-sm text-slate-400">
+            <p className="text-xs sm:text-sm text-slate-400 mt-0.5">
               Live PM2.5 forecasting, conformal 90% intervals, and drift monitoring
             </p>
           </div>
           <select
+            aria-label="Select monitoring station"
             value={stationId ?? ""}
             onChange={(e) => setStationId(Number(e.target.value))}
-            className="bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-sky-500"
+            className="w-full sm:w-auto bg-slate-900 border border-slate-700 rounded-lg px-3 py-2.5 sm:py-2 text-base sm:text-sm focus:outline-none focus:ring-2 focus:ring-sky-500"
           >
             {stations.map((s) => (
               <option key={s.id} value={s.id}>
@@ -88,83 +98,125 @@ export default function App() {
         </header>
 
         {error && (
-          <div className="rounded-lg border border-rose-500/40 bg-rose-500/10 p-4 text-sm text-rose-300">
+          <div className="rounded-lg border border-rose-500/40 bg-rose-500/10 p-3 sm:p-4 text-xs sm:text-sm text-rose-300">
             API Error: {error}
           </div>
         )}
 
-        <section className="grid grid-cols-1 md:grid-cols-4 gap-4">
-          <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-4">
-            <p className="text-xs text-slate-400 uppercase">24h Predicted PM2.5</p>
-            <p className="mt-2 text-3xl font-bold">
-              {loading || !forecast ? "—" : `${forecast.predicted_pm25} µg/m³`}
+        <section className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
+          <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-3 sm:p-4">
+            <p className="text-[11px] sm:text-xs text-slate-400 uppercase">
+              24h Predicted PM2.5
+            </p>
+            <p className="mt-1.5 sm:mt-2 text-2xl sm:text-3xl font-bold leading-tight">
+              {loading || !forecast ? "—" : `${forecast.predicted_pm25}`}
+              {!loading && forecast && (
+                <span className="ml-1 text-xs sm:text-sm font-normal text-slate-400">
+                  µg/m³
+                </span>
+              )}
             </p>
             {forecast && (
               <>
                 <span
-                  className={`mt-2 inline-block rounded-full border px-2.5 py-0.5 text-xs ${badgeClass}`}
+                  className={`mt-2 inline-block rounded-full border px-2 py-0.5 text-[11px] sm:text-xs ${badgeClass}`}
                 >
                   {forecast.aqi_category}
                 </span>
-                <p className="mt-2 text-xs text-slate-400">
-                  Target: {new Date(forecast.target_at).toLocaleString()}
+                <p className="mt-1.5 text-[11px] sm:text-xs text-slate-400 leading-snug">
+                  Target: {new Date(forecast.target_at).toLocaleString(undefined, {
+                    month: "short",
+                    day: "numeric",
+                    hour: "2-digit",
+                    minute: "2-digit",
+                  })}
                 </p>
               </>
             )}
           </div>
 
-          <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-4">
-            <p className="text-xs text-slate-400 uppercase">90% Conformal Band</p>
-            <p className="mt-2 text-xl font-semibold">
+          <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-3 sm:p-4">
+            <p className="text-[11px] sm:text-xs text-slate-400 uppercase">
+              90% Conformal Band
+            </p>
+            <p className="mt-1.5 sm:mt-2 text-base sm:text-xl font-semibold break-words">
               {loading || !forecast
                 ? "—"
                 : `[${forecast.lower_90}, ${forecast.upper_90}]`}
             </p>
-            <p className="mt-1 text-xs text-slate-400">
+            <p className="mt-1 text-[11px] sm:text-xs text-slate-400 truncate">
               {forecast
-                ? `±${forecast.conformal_q90} (${forecast.conformal_method})`
+                ? `q90=${forecast.conformal_q90} (${forecast.conformal_method})`
                 : ""}
             </p>
           </div>
 
-          <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-4">
-            <p className="text-xs text-slate-400 uppercase">Active Model</p>
-            <p className="mt-2 text-lg font-semibold truncate">
+          <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-3 sm:p-4">
+            <p className="text-[11px] sm:text-xs text-slate-400 uppercase">
+              Active Model
+            </p>
+            <p className="mt-1.5 sm:mt-2 text-sm sm:text-lg font-semibold truncate">
               {loading || !forecast ? "—" : forecast.model_name}
             </p>
-            <p className="mt-1 text-xs text-slate-400 truncate">
+            <p className="mt-1 text-[11px] sm:text-xs text-slate-400 truncate">
               {forecast ? forecast.model_version : ""}
             </p>
           </div>
 
-          <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-4">
-            <p className="text-xs text-slate-400 uppercase">Overall Drift Status</p>
-            <p className="mt-2 text-xl font-semibold uppercase">
+          <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-3 sm:p-4">
+            <p className="text-[11px] sm:text-xs text-slate-400 uppercase">
+              Drift Status
+            </p>
+            <p className="mt-1.5 sm:mt-2 text-base sm:text-xl font-semibold uppercase">
               {loading || !drift
                 ? "—"
                 : simulatedDrift
                   ? "DRIFT (SIM)"
                   : drift.drift.overall_status}
             </p>
-            <p className="mt-1 text-xs text-slate-400">
-              {readings.length} history points loaded
+            <p className="mt-1 text-[11px] sm:text-xs text-slate-400">
+              {readings.length} history pts
             </p>
           </div>
         </section>
 
         <ForecastChart readings={readings} forecast={loading ? null : forecast} />
+        <ForecastHistoryPanel history={history} loading={loading} />
+        {adminToken && (
+          <AdminForecastComparisonChart history={loading ? null : history} />
+        )}
 
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
           <DriftHealthPanel
             drift={loading ? null : drift}
             simulated={simulatedDrift}
           />
-          <AdminControlsPanel
-            stationId={stationId}
-            simulated={simulatedDrift}
-            onToggleSimulate={() => setSimulatedDrift((v) => !v)}
-            onModelChanged={() => setRefreshTick((t) => t + 1)}
-          />
+
+          <div className="space-y-2">
+            <button
+              type="button"
+              onClick={() => setShowAdminMobile((v) => !v)}
+              className="lg:hidden w-full flex items-center justify-between rounded-xl border border-slate-800 bg-slate-900/70 px-4 py-3 text-sm font-medium text-slate-200 active:bg-slate-800"
+            >
+              <span>Admin Controls &amp; Drift Simulation</span>
+              {showAdminMobile ? (
+                <ChevronUp className="h-4 w-4 text-slate-400" />
+              ) : (
+                <ChevronDown className="h-4 w-4 text-slate-400" />
+              )}
+            </button>
+
+            <div className={showAdminMobile ? "block" : "hidden lg:block"}>
+              <AdminControlsPanel
+                stationId={stationId}
+                simulated={simulatedDrift}
+                token={adminToken}
+                onTokenChange={setAdminToken}
+                onToggleSimulate={() => setSimulatedDrift((v) => !v)}
+                onModelChanged={() => setRefreshTick((t) => t + 1)}
+              />
+            </div>
+          </div>
         </div>
       </div>
     </div>

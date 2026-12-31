@@ -3,12 +3,17 @@ import pandas as pd
 from lightgbm import LGBMRegressor
 
 from app.ml.conformal import (
-    apply_log_conformal_interval,
+    apply_asym_log_conformal_interval,
     backtest_conformal_strategy,
+    compute_asym_log_conformal_quantiles,
     compute_conformal_quantile_from_scores,
-    compute_log_conformal_quantile,
 )
 from app.ml.features import FEATURE_COLS, build_feature_matrix, get_training_frame
+from sklearn.ensemble import VotingRegressor
+from sklearn.impute import SimpleImputer
+from sklearn.neural_network import MLPRegressor
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import StandardScaler
 
 # Regularized CPU-friendly defaults; L1 beat L2 on all 3 stations in CV
 DEFAULT_LGBM_PARAMS: dict = {
@@ -23,17 +28,21 @@ DEFAULT_LGBM_PARAMS: dict = {
     "reg_alpha": 0.1,
     "reg_lambda": 1.0,
     "random_state": 42,
-    "n_jobs": -1,
+    "n_jobs": 2,
     "verbose": -1,
 }
 
 CANDIDATE_SPECS: list[dict] = [
-    {"model_name": "seasonal_naive", "target_mode": "seasonal_naive", "overrides": None},
-    {"model_name": "lgbm_level_l1", "target_mode": "level", "overrides": {"objective": "regression_l1"}},
-    {"model_name": "lgbm_delta_l1", "target_mode": "delta", "overrides": {"objective": "regression_l1"}},
+    {"model_name": "seasonal_naive", "target_mode": "seasonal_naive", "model_type": "naive", "overrides": None},
+    {"model_name": "lgbm_level_l1", "target_mode": "level", "model_type": "lgbm", "overrides": {"objective": "regression_l1"}},
+    {"model_name": "lgbm_delta_l1", "target_mode": "delta", "model_type": "lgbm", "overrides": {"objective": "regression_l1"}},
+    # {"model_name": "mlp_delta", "target_mode": "delta", "model_type": "mlp", "overrides": None},
+    # {"model_name": "ensemble_lgbm_mlp_level", "target_mode": "level", "model_type": "ensemble", "overrides": {"objective": "regression_l1"}},
+    # {"model_name": "ensemble_lgbm_mlp_delta", "target_mode": "delta", "model_type": "ensemble", "overrides": {"objective": "regression_l1"}},
 ]
 
-DEFAULT_CONFORMAL_METHOD = "rolling_log"
+
+DEFAULT_CONFORMAL_METHOD = "rolling_log_asym"
 DEFAULT_CONFORMAL_WINDOW_HOURS = 336
 DEFAULT_CONFORMAL_MIN_SAMPLES = 48
 
@@ -42,6 +51,47 @@ def build_lgbm_model(overrides: dict | None = None) -> LGBMRegressor:
     params = {**DEFAULT_LGBM_PARAMS, **(overrides or {})}
     return LGBMRegressor(**params)
 
+def build_mlp_model() -> Pipeline:
+    """CPU-friendly tabular neural net with fold-safe imputation & scaling."""
+    return Pipeline(
+        [
+            ("imputer", SimpleImputer(strategy="median")),
+            ("scaler", StandardScaler()),
+            (
+                "mlp",
+                MLPRegressor(
+                    hidden_layer_sizes=(32, 16),
+                    activation="relu",
+                    alpha=1e-2,          # L2 regularization to curb overfitting
+                    batch_size=64,
+                    learning_rate_init=1e-3,
+                    max_iter=80,
+                    early_stopping=True,
+                    validation_fraction=0.1,
+                    n_iter_no_change=10,
+                    random_state=42,
+                ),
+            ),
+        ]
+    )
+
+
+def build_candidate_model(model_type: str, overrides: dict | None = None):
+    if model_type == "naive":
+        return None
+    if model_type == "lgbm":
+        return build_lgbm_model(overrides)
+    if model_type == "mlp":
+        return build_mlp_model()
+    if model_type == "ensemble":
+        return VotingRegressor(
+            estimators=[
+                ("lgbm", build_lgbm_model(overrides)),
+                ("mlp", build_mlp_model()),
+            ],
+            weights=[0.65, 0.35],
+        )
+    raise ValueError(f"Unsupported model_type: {model_type!r}")
 
 def predict_with_mode(
     model: LGBMRegressor | None,
@@ -86,7 +136,7 @@ def _backtest_rolling_log(
     window_hours: int = DEFAULT_CONFORMAL_WINDOW_HOURS,
     min_cal_samples: int = DEFAULT_CONFORMAL_MIN_SAMPLES,
 ) -> dict:
-    """Causal rolling split conformal backtest in log1p space on eval_fold."""
+    """Causal rolling asymmetric split conformal backtest in log1p space on eval_fold."""
     df = oof_df.assign(
         origin_utc=pd.to_datetime(oof_df["origin_at"], utc=True),
         target_utc=pd.to_datetime(oof_df["target_at"], utc=True),
@@ -96,7 +146,10 @@ def _backtest_rolling_log(
     lowers: list[float] = []
     uppers: list[float] = []
     y_trues: list[float] = []
-    q_vals: list[float] = []
+    q_lo_vals: list[float] = []
+    q_hi_vals: list[float] = []
+
+    half_alpha = alpha / 2.0
 
     for row in eval_rows.itertuples(index=False):
         cutoff_hi = row.origin_utc
@@ -107,16 +160,25 @@ def _backtest_rolling_log(
         if len(cal) < min_cal_samples:
             cal = df.loc[df["target_utc"] <= cutoff_hi].tail(min_cal_samples)
 
-        q_log = compute_conformal_quantile_from_scores(
-            cal["log_abs_error"].to_numpy(dtype=float),
-            alpha=alpha,
+        q_lo_log = compute_conformal_quantile_from_scores(
+            cal["log_err_lo"].to_numpy(dtype=float),
+            alpha=half_alpha,
             warn_on_clamp=False,
         )
-        lo, hi = apply_log_conformal_interval(np.array([row.y_pred]), q_log, clip_min=0.0)
+        q_hi_log = compute_conformal_quantile_from_scores(
+            cal["log_err_hi"].to_numpy(dtype=float),
+            alpha=half_alpha,
+            warn_on_clamp=False,
+        )
+
+        lo, hi = apply_asym_log_conformal_interval(
+            np.array([row.y_pred]), q_lo_log, q_hi_log, clip_min=0.0
+        )
         lowers.append(float(lo[0]))
         uppers.append(float(hi[0]))
         y_trues.append(float(row.y_true))
-        q_vals.append(float(q_log))
+        q_lo_vals.append(float(q_lo_log))
+        q_hi_vals.append(float(q_hi_log))
 
     yt = np.asarray(y_trues, dtype=float)
     lo_arr = np.asarray(lowers, dtype=float)
@@ -127,8 +189,12 @@ def _backtest_rolling_log(
         "coverage": float(np.mean(covered)) if yt.size else 0.0,
         "mean_width": float(np.mean(hi_arr - lo_arr)) if yt.size else 0.0,
         "interval_score": _interval_score(yt, lo_arr, hi_arr, alpha=alpha) if yt.size else 0.0,
-        "q_min": float(np.min(q_vals)) if q_vals else 0.0,
-        "q_max": float(np.max(q_vals)) if q_vals else 0.0,
+        "q_min": float(np.min(q_hi_vals)) if q_hi_vals else 0.0,
+        "q_max": float(np.max(q_hi_vals)) if q_hi_vals else 0.0,
+        "q_lo_min": float(np.min(q_lo_vals)) if q_lo_vals else 0.0,
+        "q_lo_max": float(np.max(q_lo_vals)) if q_lo_vals else 0.0,
+        "q_hi_min": float(np.min(q_hi_vals)) if q_hi_vals else 0.0,
+        "q_hi_max": float(np.max(q_hi_vals)) if q_hi_vals else 0.0,
     }
 
 
@@ -183,8 +249,9 @@ def evaluate_station(
     lgbm_overrides: dict | None = None,
     conformal_window_hours: int = DEFAULT_CONFORMAL_WINDOW_HOURS,
     conformal_min_samples: int = DEFAULT_CONFORMAL_MIN_SAMPLES,
+    model_type: str = "lgbm",
 ) -> dict:
-    """Run purged rolling CV for a single candidate plus rolling log conformal check."""
+    """Run purged rolling CV for a single candidate plus asymmetric rolling log conformal check."""
     if target_mode not in ("seasonal_naive", "level", "delta"):
         raise ValueError(f"Unsupported target_mode: {target_mode!r}")
 
@@ -209,10 +276,13 @@ def evaluate_station(
         if target_mode == "seasonal_naive":
             model = None
         else:
-            y_fit = (y_train - naive_train) if target_mode == "delta" else y_train
-            model = build_lgbm_model(lgbm_overrides)
-            model.fit(X_train, y_fit)
-            last_model = model
+            if target_mode == "seasonal_naive":
+                model = None
+            else:
+                y_fit = (y_train - naive_train) if target_mode == "delta" else y_train
+                model = build_candidate_model(model_type, lgbm_overrides)
+                model.fit(X_train, y_fit)
+                last_model = model
 
         y_pred = predict_with_mode(model, X_val, naive_val, target_mode)
 
@@ -253,6 +323,14 @@ def evaluate_station(
                         np.log1p(np.maximum(0.0, y_val))
                         - np.log1p(np.maximum(0.0, y_pred))
                     ),
+                    "log_err_lo": np.maximum(
+                        0.0,
+                        np.log1p(np.maximum(0.0, y_pred)) - np.log1p(np.maximum(0.0, y_val)),
+                    ),
+                    "log_err_hi": np.maximum(
+                        0.0,
+                        np.log1p(np.maximum(0.0, y_val)) - np.log1p(np.maximum(0.0, y_pred)),
+                    ),
                     "roll_std_24h": va_df["pm25_roll_std_24h"].to_numpy(dtype=float),
                     "roll_mean_24h": va_df["pm25_roll_mean_24h"].to_numpy(dtype=float),
                 }
@@ -286,32 +364,38 @@ def evaluate_station(
         min_cal_samples=conformal_min_samples,
     )
 
-    q_pooled_log = compute_log_conformal_quantile(yt_all, yp_all, alpha=alpha)
+    _, q_pooled_hi = compute_asym_log_conformal_quantiles(yt_all, yp_all, alpha=alpha)
     early = oof_df.loc[oof_df["fold"] < n_splits]
-    q_earlier_log = compute_log_conformal_quantile(
+    _, q_earlier_hi = compute_asym_log_conformal_quantiles(
         early["y_true"].to_numpy(dtype=float),
         early["y_pred"].to_numpy(dtype=float),
         alpha=alpha,
     )
 
     oof_sorted = oof_df.assign(
-        _target_utc=pd.to_datetime(oof_df["target_at"], utc=True)
-    ).sort_values("_target_utc")
-    latest_target = oof_sorted["_target_utc"].max()
+        target_utc=pd.to_datetime(oof_df["target_at"], utc=True)
+    ).sort_values("target_utc")
+    latest_target = oof_sorted["target_utc"].max()
     cutoff = latest_target - pd.Timedelta(hours=conformal_window_hours)
-    recent_oof = oof_sorted.loc[oof_sorted["_target_utc"] >= cutoff]
+    recent_oof = oof_sorted.loc[oof_sorted["target_utc"] >= cutoff]
     if len(recent_oof) < conformal_min_samples:
         recent_oof = oof_sorted.tail(conformal_min_samples)
 
-    q_live_log = compute_conformal_quantile_from_scores(
-        recent_oof["log_abs_error"].to_numpy(dtype=float),
+    q_lo_live, q_hi_live = compute_asym_log_conformal_quantiles(
+        recent_oof["y_true"].to_numpy(dtype=float),
+        recent_oof["y_pred"].to_numpy(dtype=float),
         alpha=alpha,
-        warn_on_clamp=False,
     )
 
     top_features: list[tuple[str, float]] = []
-    if last_model is not None:
-        gains = last_model.booster_.feature_importance(importance_type="gain")
+    lgbm_est = None
+    if isinstance(last_model, LGBMRegressor):
+        lgbm_est = last_model
+    elif isinstance(last_model, VotingRegressor):
+        lgbm_est = last_model.named_estimators_.get("lgbm")
+
+    if lgbm_est is not None:
+        gains = lgbm_est.booster_.feature_importance(importance_type="gain")
         top_features = [
             (name, round(float(score), 1))
             for name, score in sorted(
@@ -324,6 +408,7 @@ def evaluate_station(
     )
     return {
         "model_name": resolved_name,
+        "model_type": model_type,
         "target_mode": target_mode,
         "objective": None
         if target_mode == "seasonal_naive"
@@ -345,9 +430,11 @@ def evaluate_station(
             "alpha": alpha,
             "window_hours": conformal_window_hours,
             "min_cal_samples": conformal_min_samples,
-            "q90_live": round(q_live_log, 4),
-            "q90_pooled": round(q_pooled_log, 4),
-            "q90_from_earlier_folds": round(q_earlier_log, 4),
+            "q90_live": round(q_hi_live, 4),
+            "q90_lo_live": round(q_lo_live, 4),
+            "q90_hi_live": round(q_hi_live, 4),
+            "q90_pooled": round(q_pooled_hi, 4),
+            "q90_from_earlier_folds": round(q_earlier_hi, 4),
             "final_fold_coverage": round(rolling_log_bt["coverage"], 3),
             "final_fold_mean_width": round(rolling_log_bt["mean_width"], 2),
             "final_fold_interval_score": round(rolling_log_bt["interval_score"], 2),
@@ -382,6 +469,7 @@ def evaluate_candidates(
             alpha=alpha,
             target_mode=spec["target_mode"],
             model_name=spec["model_name"],
+            model_type=spec["model_type"],
             lgbm_overrides=spec["overrides"],
             conformal_window_hours=conformal_window_hours,
             conformal_min_samples=conformal_min_samples,

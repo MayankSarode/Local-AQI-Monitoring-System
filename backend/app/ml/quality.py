@@ -64,10 +64,10 @@ def clean_pm25_series(
 ) -> tuple[pd.Series, pd.Series]:
     """Return (pm25_target, pm25_causal).
 
-    - pm25_target: negatives and flatlines set to NaN, NO gap filling (for targets).
+    - pm25_target: non-positive values (<= 0) and flatlines set to NaN, NO gap filling (for targets).
     - pm25_causal: same cleanup, then forward-filled up to max_ffill_hours (past-only).
     """
-    neg_mask = pm25 < 0
+    neg_mask = pm25 <= 0
     flat_mask = detect_flatline_mask(pm25, min_run_hours=min_flatline_hours)
     pm25_target = pm25.mask(neg_mask | flat_mask)
     pm25_causal = pm25_target.ffill(limit=max_ffill_hours)
@@ -87,7 +87,7 @@ def run_quality_report(
 
     obs_start, obs_end = valid_idx.min(), valid_idx.max()
     obs = pm25.loc[obs_start:obs_end]
-    neg_rows = obs[obs < 0]
+    neg_rows = obs[obs <= 0]
     high_rows = obs[obs > MAX_REASONABLE_PM25]
     flat_runs = find_flatline_runs(obs, min_run_hours=min_flatline_hours)
     gaps = find_missing_gaps(pm25, min_gap_hours=min_gap_hours)

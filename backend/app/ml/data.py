@@ -22,25 +22,29 @@ def load_active_stations() -> list[dict]:
     return df.to_dict(orient="records")
 
 
-def load_station_series(station_id: int) -> pd.DataFrame:
+def load_station_series(
+    station_id: int,
+    include_forecast_weather: bool = True,
+) -> pd.DataFrame:
     """Return a continuous hourly UTC DataFrame joining PM2.5 and weather."""
     aq_stmt = (
         select(AirQualityReading.recorded_at, AirQualityReading.pm25)
         .where(AirQualityReading.station_id == station_id)
         .order_by(AirQualityReading.recorded_at)
     )
-    wx_stmt = (
-        select(
-            WeatherReading.recorded_at,
-            WeatherReading.temperature_c,
-            WeatherReading.relative_humidity,
-            WeatherReading.wind_speed_kmh,
-            WeatherReading.precipitation_mm,
-            WeatherReading.is_forecast,
-        )
-        .where(WeatherReading.station_id == station_id)
-        .order_by(WeatherReading.recorded_at)
-    )
+    wx_stmt = select(
+        WeatherReading.recorded_at,
+        WeatherReading.temperature_c,
+        WeatherReading.relative_humidity,
+        WeatherReading.wind_speed_kmh,
+        WeatherReading.precipitation_mm,
+        WeatherReading.is_forecast,
+    ).where(WeatherReading.station_id == station_id)
+
+    if not include_forecast_weather:
+        wx_stmt = wx_stmt.where(WeatherReading.is_forecast.is_(False))
+
+    wx_stmt = wx_stmt.order_by(WeatherReading.recorded_at)
 
     aq_df = pd.read_sql(aq_stmt, engine)
     wx_df = pd.read_sql(wx_stmt, engine)
@@ -86,11 +90,11 @@ def load_station_series(station_id: int) -> pd.DataFrame:
         )
         wx_df["is_forecast"] = wx_df["is_forecast"].astype("boolean")
 
-    # Start at first PM2.5 reading; extend through future forecast weather
+    # Start at first PM2.5 reading; extend through future forecast weather when included
     grid_start = aq_df.index.min()
     grid_end = (
         max(aq_df.index.max(), wx_df.index.max())
-        if not wx_df.empty
+        if (include_forecast_weather and not wx_df.empty)
         else aq_df.index.max()
     )
     full_idx = pd.date_range(start=grid_start, end=grid_end, freq="h", tz="UTC").as_unit(

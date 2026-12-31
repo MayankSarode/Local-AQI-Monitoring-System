@@ -69,6 +69,6 @@ def get_station_readings(
         "readings": [
             {"recorded_at": ts.isoformat(), "pm25": round(float(val), 2)}
             for ts, val in rows
-            if val is not None and val >= 0
+            if val is not None and val > 0
         ],
     }

@@ -4,6 +4,8 @@ import { api, type ModelVersion } from "../api";
 interface Props {
   stationId: number | null;
   simulated: boolean;
+  token: string | null;
+  onTokenChange: (token: string | null) => void;
   onToggleSimulate: () => void;
   onModelChanged: () => void;
 }
@@ -11,10 +13,11 @@ interface Props {
 export default function AdminControlsPanel({
   stationId,
   simulated,
+  token,
+  onTokenChange,
   onToggleSimulate,
   onModelChanged,
 }: Props) {
-  const [token, setToken] = useState<string | null>(null);
   const [username, setUsername] = useState("admin");
   const [password, setPassword] = useState("");
   const [models, setModels] = useState<ModelVersion[]>([]);
@@ -40,7 +43,7 @@ export default function AdminControlsPanel({
     setMessage(null);
     try {
       const res = await api.login(username, password);
-      setToken(res.access_token);
+      onTokenChange(res.access_token);
       setPassword("");
       setMessage("Authenticated as admin.");
     } catch (err) {
@@ -157,7 +160,7 @@ export default function AdminControlsPanel({
             <button
               type="button"
               onClick={() => {
-                setToken(null);
+                onTokenChange(null);
                 setModels([]);
                 setMessage("Signed out.");
               }}
