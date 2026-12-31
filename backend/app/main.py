@@ -27,6 +27,9 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+@app.get("/ping", tags=["health"])
+def ping():
+    return {"status": "ok"}
 
 @app.get("/health", tags=["health"])
 def health_check():
